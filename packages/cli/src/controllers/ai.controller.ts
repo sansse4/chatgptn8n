@@ -53,7 +53,7 @@ export class AiController {
 
 			res.on('close', handleClose);
 
-			const { text, workflowContext } = payload.payload;
+			const { text, workflowContext, useDeprecatedCredentials } = payload.payload;
 			const aiResponse = this.workflowBuilderService.chat(
 				{
 					message: text,
@@ -62,6 +62,7 @@ export class AiController {
 						executionData: workflowContext.executionData,
 						executionSchema: workflowContext.executionSchema,
 					},
+					useDeprecatedCredentials,
 				},
 				req.user,
 				signal,
