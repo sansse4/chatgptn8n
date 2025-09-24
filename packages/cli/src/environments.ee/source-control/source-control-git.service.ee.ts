@@ -83,7 +83,7 @@ export class SourceControlGitService {
 
 		sourceControlFoldersExistCheck([gitFolder, sshFolder]);
 
-		await this.setGitSshCommand(gitFolder, sshFolder);
+		await this.setGitCommand(gitFolder, sshFolder);
 
 		if (!(await this.checkRepositorySetup())) {
 			await (this.git as unknown as SimpleGit).init();
@@ -96,28 +96,11 @@ export class SourceControlGitService {
 		}
 	}
 
-	/**
-	 * Update the SSH command with the path to the temp file containing the private key from the DB.
-	 */
-	async setGitSshCommand(
+	async setGitCommand(
 		gitFolder = this.sourceControlPreferencesService.gitFolder,
 		sshFolder = this.sourceControlPreferencesService.sshFolder,
 	) {
-		const privateKeyPath = await this.sourceControlPreferencesService.getPrivateKeyPath();
-
-		const sshKnownHosts = path.join(sshFolder, 'known_hosts');
-
-		// Convert paths to POSIX format for SSH command (works cross-platform)
-		// Use regex to handle both Windows (\) and POSIX (/) separators regardless of current platform
-		const normalizedPrivateKeyPath = privateKeyPath.split(/[/\\]/).join('/');
-		const normalizedKnownHostsPath = sshKnownHosts.split(/[/\\]/).join('/');
-
-		// Escape double quotes to prevent command injection
-		const escapedPrivateKeyPath = normalizedPrivateKeyPath.replace(/"/g, '\\"');
-		const escapedKnownHostsPath = normalizedKnownHostsPath.replace(/"/g, '\\"');
-
-		// Quote paths to handle spaces and special characters
-		const sshCommand = `ssh -o UserKnownHostsFile="${escapedKnownHostsPath}" -o StrictHostKeyChecking=no -i "${escapedPrivateKeyPath}"`;
+		const preferences = this.sourceControlPreferencesService.getPreferences();
 
 		this.gitOptions = {
 			baseDir: gitFolder,
@@ -128,9 +111,28 @@ export class SourceControlGitService {
 
 		const { simpleGit } = await import('simple-git');
 
-		this.git = simpleGit(this.gitOptions)
-			.env('GIT_SSH_COMMAND', sshCommand)
-			.env('GIT_TERMINAL_PROMPT', '0');
+		if (preferences.connectionType === 'https') {
+			this.git = simpleGit(this.gitOptions).env('GIT_TERMINAL_PROMPT', '0');
+		} else if (preferences.connectionType === 'ssh') {
+			const privateKeyPath = await this.sourceControlPreferencesService.getPrivateKeyPath();
+			const sshKnownHosts = path.join(sshFolder, 'known_hosts');
+
+			// Convert paths to POSIX format for SSH command (works cross-platform)
+			// Use regex to handle both Windows (\) and POSIX (/) separators regardless of current platform
+			const normalizedPrivateKeyPath = privateKeyPath.split(/[/\\]/).join('/');
+			const normalizedKnownHostsPath = sshKnownHosts.split(/[/\\]/).join('/');
+
+			// Escape double quotes to prevent command injection
+			const escapedPrivateKeyPath = normalizedPrivateKeyPath.replace(/"/g, '\\"');
+			const escapedKnownHostsPath = normalizedKnownHostsPath.replace(/"/g, '\\"');
+
+			// Quote paths to handle spaces and special characters
+			const sshCommand = `ssh -o UserKnownHostsFile="${escapedKnownHostsPath}" -o StrictHostKeyChecking=no -i "${escapedPrivateKeyPath}"`;
+
+			this.git = simpleGit(this.gitOptions)
+				.env('GIT_SSH_COMMAND', sshCommand)
+				.env('GIT_TERMINAL_PROMPT', '0');
+		}
 	}
 
 	resetService() {
@@ -158,9 +160,28 @@ export class SourceControlGitService {
 		}
 		try {
 			const remotes = await this.git.getRemotes(true);
-			const foundRemote = remotes.find(
-				(e) => e.name === SOURCE_CONTROL_ORIGIN && e.refs.push === remote,
-			);
+			const foundRemote = remotes.find((e) => {
+				if (e.name !== SOURCE_CONTROL_ORIGIN) return false;
+
+				// Normalize URLs by removing credentials to safely compare HTTPS URLs
+				// that may contain username/password authentication details
+				const normalizeUrl = (url: string) => {
+					try {
+						const urlObj = new URL(url);
+						urlObj.username = '';
+						urlObj.password = '';
+						return urlObj.toString();
+					} catch {
+						return url;
+					}
+				};
+
+				const remoteNormalized = normalizeUrl(e.refs.push);
+				const inputNormalized = normalizeUrl(remote);
+
+				return remoteNormalized === inputNormalized;
+			});
+
 			if (foundRemote) {
 				this.logger.debug(`Git remote found: ${foundRemote.name}: ${foundRemote.refs.push}`);
 				return true;
@@ -176,23 +197,31 @@ export class SourceControlGitService {
 	async initRepository(
 		sourceControlPreferences: Pick<
 			SourceControlPreferences,
-			'repositoryUrl' | 'branchName' | 'initRepo'
+			'repositoryUrl' | 'branchName' | 'initRepo' | 'connectionType'
 		>,
 		user: User,
 	): Promise<void> {
 		if (!this.git) {
 			throw new UnexpectedError('Git is not initialized (Promise)');
 		}
-		if (sourceControlPreferences.initRepo) {
+		const { branchName, initRepo, repositoryUrl, connectionType } = sourceControlPreferences;
+
+		if (initRepo) {
 			try {
 				await this.git.init();
 			} catch (error) {
 				this.logger.debug(`Git init: ${(error as Error).message}`);
 			}
 		}
+
 		try {
-			await this.git.addRemote(SOURCE_CONTROL_ORIGIN, sourceControlPreferences.repositoryUrl);
-			this.logger.debug(`Git remote added: ${sourceControlPreferences.repositoryUrl}`);
+			const authorizedRepositoryUrl =
+				connectionType === 'https'
+					? await this.getAuthorizedHttpsRepositoryUrl(repositoryUrl)
+					: repositoryUrl;
+			await this.git.addRemote(SOURCE_CONTROL_ORIGIN, authorizedRepositoryUrl);
+			// make sure to not log authorized url
+			this.logger.debug(`Git remote added: ${repositoryUrl}`);
 		} catch (error) {
 			if ((error as Error).message.includes('remote origin already exists')) {
 				this.logger.debug(`Git remote already exists: ${(error as Error).message}`);
@@ -207,18 +236,30 @@ export class SourceControlGitService {
 			user.email ?? SOURCE_CONTROL_DEFAULT_EMAIL,
 		);
 
-		await this.trackRemoteIfReady(sourceControlPreferences.branchName);
+		await this.trackRemoteIfReady(branchName);
 
-		if (sourceControlPreferences.initRepo) {
+		if (initRepo) {
 			try {
 				const branches = await this.getBranches();
 				if (branches.branches?.length === 0) {
-					await this.git.raw(['branch', '-M', sourceControlPreferences.branchName]);
+					await this.git.raw(['branch', '-M', branchName]);
 				}
 			} catch (error) {
 				this.logger.debug(`Git init: ${(error as Error).message}`);
 			}
 		}
+	}
+
+	private async getAuthorizedHttpsRepositoryUrl(repositoryUrl: string): Promise<string> {
+		const credentials = await this.sourceControlPreferencesService.getDecryptedHttpsCredentials();
+		if (!credentials) {
+			throw new UnexpectedError('HTTPS connection type specified but no credentials found');
+		}
+
+		const urlObj = new URL(repositoryUrl);
+		urlObj.username = encodeURIComponent(credentials.username);
+		urlObj.password = encodeURIComponent(credentials.password);
+		return urlObj.toString();
 	}
 
 	/**
@@ -323,7 +364,7 @@ export class SourceControlGitService {
 		if (!this.git) {
 			throw new UnexpectedError('Git is not initialized (fetch)');
 		}
-		await this.setGitSshCommand();
+		await this.setGitCommand();
 		return await this.git.fetch();
 	}
 
@@ -331,7 +372,7 @@ export class SourceControlGitService {
 		if (!this.git) {
 			throw new UnexpectedError('Git is not initialized (pull)');
 		}
-		await this.setGitSshCommand();
+		await this.setGitCommand();
 		const params = {};
 		if (options.ffOnly) {
 			Object.assign(params, { '--ff-only': true });
@@ -349,7 +390,7 @@ export class SourceControlGitService {
 		if (!this.git) {
 			throw new UnexpectedError('Git is not initialized ({)');
 		}
-		await this.setGitSshCommand();
+		await this.setGitCommand();
 		if (force) {
 			return await this.git.push(SOURCE_CONTROL_ORIGIN, branch, ['-f']);
 		}
