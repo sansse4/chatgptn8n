@@ -117,19 +117,36 @@ const projectMembersActions = computed<Array<UserAction<ProjectMemberData>>>(() 
 	},
 ]);
 
-const onAddMember = (userId: string) => {
-	isDirty.value = true;
+const onAddMember = async (userId: string) => {
+	if (!projectsStore.currentProject) return;
 	const user = usersStore.usersById[userId];
 	if (!user) return;
 
-	const { id, firstName, lastName, email } = user;
-	const relation = { id, firstName, lastName, email } as ProjectRelation;
+	const role = firstLicensedRole.value;
+	if (!role) return;
 
-	if (firstLicensedRole.value) {
-		relation.role = firstLicensedRole.value;
+	// Optimistically update UI
+	if (!formData.value.relations.find((r) => r.id === userId)) {
+		formData.value.relations.push({ id: userId, role });
 	}
 
-	formData.value.relations.push(relation);
+	try {
+		suppressNextSync.value = true;
+		await projectsStore.addMember(projectsStore.currentProject.id, { userId, role });
+		toast.showMessage({
+			type: 'success',
+			title: i18n.baseText('projects.settings.member.added.title'),
+		});
+		telemetry.track('User added member to project', {
+			project_id: projectsStore.currentProject.id,
+			target_user_id: userId,
+			role,
+		});
+	} catch (error) {
+		// Rollback optimistic change
+		formData.value.relations = formData.value.relations.filter((r) => r.id !== userId);
+		toast.showError(error, i18n.baseText('projects.settings.save.error.title'));
+	}
 };
 
 const onUpdateMemberRole = async ({ userId, role }: { userId: string; role: ProjectRole }) => {
@@ -149,13 +166,8 @@ const onUpdateMemberRole = async ({ userId, role }: { userId: string; role: Proj
 	formData.value.relations[memberIndex].role = role;
 
 	try {
-		await projectsStore.updateProject(projectsStore.currentProject.id, {
-			relations: formData.value.relations.map((r: ProjectRelation) => ({
-				userId: r.id,
-				role: r.role,
-			})),
-		});
-
+		suppressNextSync.value = true;
+		await projectsStore.updateMemberRole(projectsStore.currentProject.id, userId, role);
 		toast.showMessage({
 			type: 'success',
 			title: i18n.baseText('projects.settings.memberRole.updated.title'),
@@ -193,11 +205,7 @@ async function onRemoveMember(userId: string) {
 	try {
 		// Prevent next sync from wiping unsaved edits
 		suppressNextSync.value = true;
-		await projectsStore.updateProject(current.id, {
-			relations: current.relations
-				.filter((r) => r.id !== userId)
-				.map((r) => ({ userId: r.id, role: r.role })),
-		});
+		await projectsStore.removeMember(current.id, userId);
 		toast.showMessage({
 			type: 'success',
 			title: i18n.baseText('projects.settings.member.removed.title'),
@@ -306,18 +314,10 @@ const updateProject = async () => {
 		return;
 	}
 	try {
-		if (formData.value.relations.some((r) => r.role === 'project:personalOwner')) {
-			throw new Error('Invalid role selected for this project.');
-		}
-
+		// Persist only scalar project settings here
 		await projectsStore.updateProject(projectsStore.currentProject.id, {
 			name: formData.value.name ?? '',
-			icon: projectIcon.value,
 			description: formData.value.description ?? '',
-			relations: formData.value.relations.map((r: ProjectRelation) => ({
-				userId: r.id,
-				role: r.role,
-			})),
 		});
 		isDirty.value = false;
 	} catch (error) {
@@ -383,11 +383,19 @@ const selectProjectNameIfMatchesDefault = () => {
 };
 
 const onIconUpdated = async () => {
-	await updateProject();
-	toast.showMessage({
-		title: i18n.baseText('projects.settings.icon.update.successful.title'),
-		type: 'success',
-	});
+	if (!projectsStore.currentProject) return;
+	try {
+		// Update only the icon; do not persist name/description here
+		await projectsStore.updateProject(projectsStore.currentProject.id, {
+			icon: projectIcon.value,
+		});
+		toast.showMessage({
+			title: i18n.baseText('projects.settings.icon.update.successful.title'),
+			type: 'success',
+		});
+	} catch (error) {
+		toast.showError(error, i18n.baseText('projects.settings.save.error.title'));
+	}
 };
 
 // Skip one sync after targeted updates (e.g. removal) to preserve unsaved edits
@@ -485,11 +493,14 @@ onMounted(() => {
 	<div :class="$style.projectSettings" data-test-id="project-settings-container">
 		<div :class="$style.header">
 			<ProjectHeader />
+			<N8nText tag="h1" size="xlarge" class="pt-xs pb-m">
+				{{ i18n.baseText('projects.settings.info') }}
+			</N8nText>
 		</div>
 		<form @submit.prevent="onSubmit">
 			<fieldset>
 				<label for="projectName">{{ i18n.baseText('projects.settings.name') }}</label>
-				<div :class="$style['project-name']">
+				<div :class="$style.projectName">
 					<N8nIconPicker
 						v-model="projectIcon"
 						:button-tooltip="i18n.baseText('projects.settings.iconPicker.button.tooltip')"
@@ -504,7 +515,7 @@ onMounted(() => {
 						name="name"
 						required
 						data-test-id="project-settings-name-input"
-						:class="$style['project-name-input']"
+						:class="$style.projectNameInput"
 						@enter="onSubmit"
 						@input="onTextInput"
 						@validate="isValid = $event"
@@ -522,13 +533,39 @@ onMounted(() => {
 					:maxlength="512"
 					:autosize="true"
 					data-test-id="project-settings-description-input"
+					:class="$style.projectDescriptionInput"
 					@enter="onSubmit"
 					@input="onTextInput"
 					@validate="isValid = $event"
 				/>
 			</fieldset>
+			<fieldset v-if="isDirty" :class="$style.buttons">
+				<div>
+					<small class="mr-2xs">{{
+						i18n.baseText('projects.settings.message.unsavedChanges')
+					}}</small>
+					<N8nButton
+						type="secondary"
+						native-type="button"
+						class="mr-2xs"
+						data-test-id="project-settings-cancel-button"
+						@click.stop.prevent="onCancel"
+						>{{ i18n.baseText('projects.settings.button.cancel') }}</N8nButton
+					>
+				</div>
+				<N8nButton
+					:disabled="!isValid"
+					type="primary"
+					data-test-id="project-settings-save-button"
+					>{{ i18n.baseText('projects.settings.button.save') }}</N8nButton
+				>
+			</fieldset>
 			<fieldset>
-				<label for="projectMembers">{{ i18n.baseText('projects.settings.projectMembers') }}</label>
+				<h3>
+					<label for="projectMembers">{{
+						i18n.baseText('projects.settings.projectMembers')
+					}}</label>
+				</h3>
 				<N8nUserSelect
 					id="projectMembers"
 					class="mb-s"
@@ -569,30 +606,7 @@ onMounted(() => {
 					/>
 				</div>
 			</fieldset>
-			<fieldset :class="$style.buttons">
-				<div>
-					<small v-if="isDirty" class="mr-2xs">{{
-						i18n.baseText('projects.settings.message.unsavedChanges')
-					}}</small>
-					<N8nButton
-						:disabled="!isDirty"
-						type="secondary"
-						native-type="button"
-						class="mr-2xs"
-						data-test-id="project-settings-cancel-button"
-						@click.stop.prevent="onCancel"
-						>{{ i18n.baseText('projects.settings.button.cancel') }}</N8nButton
-					>
-				</div>
-				<N8nButton
-					:disabled="!isDirty || !isValid"
-					type="primary"
-					data-test-id="project-settings-save-button"
-					>{{ i18n.baseText('projects.settings.button.save') }}</N8nButton
-				>
-			</fieldset>
 			<fieldset>
-				<hr class="mb-2xl" />
 				<h3 class="mb-xs">{{ i18n.baseText('projects.settings.danger.title') }}</h3>
 				<small>{{ i18n.baseText('projects.settings.danger.message') }}</small>
 				<br />
@@ -632,14 +646,22 @@ onMounted(() => {
 		width: 100%;
 		max-width: var(--content-container-width);
 		padding: 0 var(--spacing-2xl);
+		/* Narrower fields for name/description */
+		--project-field-width: 560px;
 
 		fieldset {
-			padding-bottom: var(--spacing-2xl);
+			padding-bottom: var(--spacing-xl);
+
+			h3 {
+				label {
+					font-size: var(--font-size-l);
+				}
+			}
 
 			label {
 				display: block;
 				margin-bottom: var(--spacing-xs);
-				font-size: var(--font-size-xl);
+				font-size: var(--font-size-s);
 			}
 		}
 	}
@@ -657,7 +679,7 @@ onMounted(() => {
 
 .buttons {
 	display: flex;
-	justify-content: flex-end;
+	justify-content: flex-start;
 	align-items: center;
 }
 
@@ -670,12 +692,22 @@ onMounted(() => {
 	margin-bottom: var(--spacing-s);
 }
 
-.project-name {
+.projectName {
 	display: flex;
 	gap: var(--spacing-2xs);
+	max-width: var(--project-field-width);
 
-	.project-name-input {
+	.projectNameInput {
 		flex: 1;
 	}
+}
+
+.projectDescriptionInput {
+	max-width: var(--project-field-width);
+}
+
+/* Ensure textarea uses regular UI font, not monospace */
+.projectDescriptionInput :global(textarea) {
+	font-family: var(--font-family);
 }
 </style>
